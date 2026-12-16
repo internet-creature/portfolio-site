@@ -1,0 +1,193 @@
+# Builds a preview of each PR for Playground OS (pos.internetcreaturestudios.com).
+# It adds no deploy and leaves GitHub Pages alone, so internetcreature.dev
+# still publishes only from main. The source copy lives in
+# internet-creature-studios/playground-os at site-ci/portfolio-pos-preview.yml.
+#
+# The portfolio is plain files with no build step, so "build" here copies the
+# site (everything but .git and .github) into dist-portfolio and takes a still.
+# Its preview addresses start with "pf-" (playground-os config/repos.json).
+#
+# Four jobs, so the PR's own code never runs next to a key:
+#   start    records the deployment. Runs no PR code.
+#   build    copies the site and takes the still. No secrets, read-only token.
+#   publish  uploads the files with the R2 key. Never checks out or runs PR code.
+#   failed   records a failure, if any job failed.
+# Same-repo PRs only, for pull requests and manual runs alike: this repo is
+# public, and a fork's PR never reaches the key.
+#
+# Needs the same two secrets as the studio repos, added here too (organization
+# secrets don't reach a personal account's repos):
+#   R2_PREVIEWS_ACCESS_KEY_ID, R2_PREVIEWS_SECRET_ACCESS_KEY
+name: POS preview
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number to preview
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: pos-preview-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: true
+
+env:
+  # Checklist step 4: the R2 endpoint shown under the token (not secret).
+  R2_ENDPOINT: https://5ccfa51aca5f37af7258e921d09735bd.r2.cloudflarestorage.com
+  BUCKET: nexus-previews
+  PREVIEW_BASE_DOMAIN: preview.internetcreaturestudios.com
+
+jobs:
+  start:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      deployments: write
+      pull-requests: read
+    outputs:
+      number: ${{ steps.pr.outputs.number }}
+      sha: ${{ steps.pr.outputs.sha }}
+      prefix: ${{ steps.pr.outputs.prefix }}
+      url: ${{ steps.pr.outputs.url }}
+      deployment: ${{ steps.deployment.outputs.id }}
+    steps:
+      - name: Which PR and commit (same repo only)
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number || inputs.pr }}
+        run: |
+          case "$NUMBER" in (''|*[!0-9]*) echo "pr must be a number"; exit 1;; esac
+          PR=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER")
+          HEAD_REPO=$(jq -r .head.repo.full_name <<<"$PR")
+          if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            echo "PR #$NUMBER comes from $HEAD_REPO. Previews are for this repo's own branches only."; exit 1
+          fi
+          SHA=$(jq -r .head.sha <<<"$PR")
+          case "$SHA" in (*[!0-9a-f]*|'') echo "unexpected head sha"; exit 1;; esac
+          echo "number=$NUMBER" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "prefix=previews/${GITHUB_REPOSITORY/\//__}/$NUMBER/$SHA" >> "$GITHUB_OUTPUT"
+          # This build's own address (POS attaches it once the preview is ready).
+          echo "url=https://pf-$NUMBER-${SHA:0:10}.$PREVIEW_BASE_DOMAIN" >> "$GITHUB_OUTPUT"
+
+      - name: Record the preview as building
+        id: deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.pr.outputs.sha }}
+        run: |
+          ID=$(jq -n --arg ref "$SHA" \
+            '{ref: $ref, environment: "pos-preview", auto_merge: false, required_contexts: [], transient_environment: true, production_environment: false}' \
+            | gh api "repos/$GITHUB_REPOSITORY/deployments" --input - --jq .id)
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
+          gh api "repos/$GITHUB_REPOSITORY/deployments/$ID/statuses" -f state=in_progress -f description="Building the preview" >/dev/null
+
+  build:
+    needs: start
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      step: ${{ steps.build.outputs.step }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.start.outputs.sha }}
+          persist-credentials: false
+      - name: Copy the site (no build step, no secrets)
+        id: build
+        run: |
+          echo "step=the portfolio" >> "$GITHUB_OUTPUT"
+          mkdir dist-portfolio
+          tar --exclude=./.git --exclude=./.github --exclude=./dist-portfolio -cf - . | tar -xf - -C dist-portfolio
+          test -f dist-portfolio/index.html
+          echo "step=" >> "$GITHUB_OUTPUT"
+
+      - name: Still for the resting bubble (no secrets here)
+        continue-on-error: true
+        run: |
+          mkdir -p /tmp/still && cd /tmp/still
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund playwright@1 >/dev/null
+          npx playwright install --with-deps chromium
+          npx --yes http-server@14 "$GITHUB_WORKSPACE/dist-portfolio" -p 4173 -s &
+          npx --yes wait-on@8 http://localhost:4173 -t 30000
+          node -e '
+            const { chromium } = require("playwright");
+            (async () => {
+              const browser = await chromium.launch();
+              const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+              await page.goto("http://localhost:4173/", { waitUntil: "networkidle" });
+              await page.waitForTimeout(1500);
+              await page.screenshot({ path: process.env.GITHUB_WORKSPACE + "/thumb.png" });
+              await browser.close();
+            })();
+          '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview
+          path: |
+            dist-portfolio
+            thumb.png
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 1
+
+  publish:
+    needs: [start, build]
+    runs-on: ubuntu-latest
+    permissions:
+      deployments: write
+    steps:
+      # Built files only. Nothing from the PR is run in this job.
+      - uses: actions/download-artifact@v4
+        with:
+          name: preview
+          path: preview
+
+      - name: Upload to R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_PREVIEWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_PREVIEWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          PREFIX: ${{ needs.start.outputs.prefix }}
+        run: |
+          aws s3 sync preview/dist-portfolio "s3://$BUCKET/$PREFIX/portfolio/" --endpoint-url "$R2_ENDPOINT" --only-show-errors
+          if [ -f preview/thumb.png ]; then
+            aws s3 cp preview/thumb.png "s3://$BUCKET/$PREFIX/thumb.png" --endpoint-url "$R2_ENDPOINT" --content-type image/png --only-show-errors
+          fi
+
+      - name: Record the preview as ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ID: ${{ needs.start.outputs.deployment }}
+          URL: ${{ needs.start.outputs.url }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/deployments/$ID/statuses" \
+            -f state=success -f description="sites=portfolio" -f environment_url="$URL" >/dev/null
+
+  failed:
+    needs: [start, build, publish]
+    if: failure() && needs.start.outputs.deployment
+    runs-on: ubuntu-latest
+    permissions:
+      deployments: write
+    steps:
+      - name: Record the preview as failed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ID: ${{ needs.start.outputs.deployment }}
+          STEP: ${{ needs.build.outputs.step }}
+          BUILD: ${{ needs.build.result }}
+        run: |
+          if [ "$BUILD" = "failure" ] && [ -n "$STEP" ]; then LINE="The preview didn't build: $STEP failed to build."
+          elif [ "$BUILD" = "failure" ]; then LINE="The preview didn't build."
+          else LINE="The preview built but didn't upload."; fi
+          gh api "repos/$GITHUB_REPOSITORY/deployments/$ID/statuses" \
+            -f state=failure -f description="$LINE" >/dev/null
